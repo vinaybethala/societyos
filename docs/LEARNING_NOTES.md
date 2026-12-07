@@ -276,3 +276,56 @@
 - **State Machine Pattern in Java:** Using Java `enum` + `EnumSet` for clean workflow validation.
 - **Spring `@Async` & AOP Proxies:** Self-invocation caveats, `Future`/`CompletableFuture` return types, and custom `AsyncUncaughtExceptionHandler`.
 - **Database Aggregation vs Denormalization:** Computing `AVG` on demand vs storing materialized `average_rating` on `vendors`.
+
+---
+
+## Phase 5: Visitor Management (Pre-Approval Passes, Gate Verification & Walk-In Flows)
+
+### 1. What Was Built and Key Design Decisions
+
+#### A. Schema Evolution via Flyway (`V3__visitor_nullable_approver.sql`)
+- **Decision:** Added `V3__visitor_nullable_approver.sql` (`ALTER TABLE visitors MODIFY COLUMN approved_by_user_id BIGINT NULL`) rather than editing `V1__init_schema.sql`.
+  * **Why:** In Flyway, once a migration (`V1`) has been applied and checksummed in `flyway_schema_history`, modifying `V1` causes a checksum validation error on startup! Schema changes in production must always be written as new incremental versioned migrations (`V3`, `V4`, etc.). Allowing `approved_by_user_id` to be `NULL` accurately models walk-in visitors who are in `PENDING_APPROVAL` before any resident approves or rejects them.
+
+#### B. Cryptographically Unpredictable One-Time Pass Codes
+- **Decision:** Generated pass codes (`VIS-XXXXXX` / `WLK-XXXXXX`) using `java.security.SecureRandom` over a 32-character unambiguous alphabet (omitting `0/O` and `1/I` to prevent visual misreading at the gate), verified against `visitorRepository.existsByPassCode(...)`.
+  * **Why:** Sequential IDs (`1, 2, 3`) or `java.util.Random` are predictable—someone could guess another flat's visitor pass code. `SecureRandom` combined with a unique database constraint (`pass_code UNIQUE`) guarantees unpredictability and uniqueness.
+
+#### C. Defense-in-Depth Gate Verification (`verify-and-checkin`)
+- **Decision:** Enforced strict gate validation rules in order:
+  1. **Pass existence**: `404 Not Found` if `passCode` does not exist.
+  2. **Flat verification**: Rejects if the flat ID presented at the gate does not match the pass's `flatId`.
+  3. **Single-use & status validation**: Rejects `CHECKED_IN`, `CHECKED_OUT`, `REJECTED`, `PENDING_APPROVAL`, and `EXPIRED` passes.
+  4. **Time-window validation**: Rejects entry before `validFrom` or after `validTo`.
+  * **Why:** A gate pass is a physical security credential; checking flat binding, single-use state, and time window inside a single `@Transactional` call prevents pass sharing, replay attacks, and unauthorized entry.
+
+#### D. Dynamic Multi-Filter Visitor Log Search
+- **Decision:** Implemented `VisitorRepository.searchVisitors(...)` using optional JPQL predicates (`:param IS NULL OR ...`) paired with `@EntityGraph(attributePaths = {"flat", "flat.block", "approvedBy", "securityGuard"})` and `Pageable`.
+  * **Why:** Security guards and admins need to filter gate logs by `flatId`, `status`, `visitorType`, and date range (`fromTime`, `toTime`) without writing 16 separate `findBy...` repository methods and without triggering N+1 queries.
+
+---
+
+### 2. Five Likely Interview Questions with Model Answers
+
+#### Q1: Why can't you simply edit `V1__init_schema.sql` when a requirement changes after Phase 1?
+> **Answer:** Flyway computes a CRC32 checksum of every applied migration script and stores it in `flyway_schema_history`. If an already-applied script is modified, Flyway throws a `FlywayValidateException` on boot and refuses to start the application. Instead, you must add a new versioned migration (`V3__...sql`) so existing environments cleanly evolve from `V2 -> V3` while fresh environments run `V1 -> V2 -> V3`.
+
+#### Q2: Why did you use `SecureRandom` instead of `java.util.Random` or `UUID` truncation for gate pass codes?
+> **Answer:** `java.util.Random` uses a linear congruential generator whose seed can be inferred after observing a few outputs, making future pass codes guessable. `SecureRandom` draws from the OS cryptographic entropy pool (`CSPRNG`), making pass codes unpredictable while keeping them short (6 random characters from a 32-char unambiguous alphabet = $32^6 \approx 1.07\text{ billion}$ combinations) and easy for security guards to read/type at the gate.
+
+#### Q3: How do you prevent a race condition if two security guards scan the same visitor pass at two gates at the exact same millisecond?
+> **Answer:** Within `@Transactional`, both transactions read `status = PRE_APPROVED`. In MySQL `REPEATABLE_READ` (or by adding `@Version` optimistic locking on `Visitor`), the second transaction either sees the conflict or we can add `@Version` / an atomic conditional update `UPDATE visitors SET status = 'CHECKED_IN' WHERE id = :id AND status = 'PRE_APPROVED'` returning `rowsAffected == 1`. If `rowsAffected == 0`, the second scan immediately rejects as already used.
+
+#### Q4: Why do we use `EntityGraph` on `searchVisitors` when `Visitor` has 4 `@ManyToOne(fetch = LAZY)` fields (`flat`, `flat.block`, `approvedBy`, `securityGuard`)?
+> **Answer:** Without `@EntityGraph`, mapping a page of 20 `Visitor` entities to `VisitorResponse` DTOs would trigger $1 + 20 \times 4 = 81$ SQL queries (`N+1` problem). `@EntityGraph` fetches all required associations in a single `LEFT OUTER JOIN` query while keeping `LAZY` as the default for all other queries that don't need them.
+
+#### Q5: In `VisitorController`, why do we resolve `securityGuardId` and `approvedByUserId` from `SecurityUtils.getCurrentUserId()` instead of taking them in the JSON request body?
+> **Answer:** Never trust client-supplied identity fields. A malicious user could spoof another resident's `userId` to approve a visitor for someone else's flat, or spoof a guard ID. Reading the user ID strictly from the cryptographically signed JWT inside `SecurityContextHolder` (and verifying flat residency against `residents`) guarantees tamper-proof audit trails and authorization.
+
+---
+
+### 3. Core Concepts to Revise for Interviews
+- **Flyway Checksums & Incremental Migrations:** Why applied migrations are immutable.
+- **Cryptographic Randomness (`SecureRandom` vs `Random`)** and human-friendly encoding (omitting ambiguous characters `0/O`, `1/I`).
+- **Dynamic Queries in Spring Data JPA:** JPQL optional parameters vs JPA `Specification` / Criteria API vs QueryDSL.
+- **Role-Based vs Resource-Based (Ownership) Authorization:** `@PreAuthorize("hasRole('RESIDENT')")` checks *role*, while `verifyFlatResidentOrAdmin` checks *resource ownership* (IDOR prevention).
