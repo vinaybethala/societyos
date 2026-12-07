@@ -10,6 +10,7 @@ import org.springframework.data.jpa.repository.Query;
 import org.springframework.data.repository.query.Param;
 import org.springframework.stereotype.Repository;
 
+import java.util.List;
 import java.util.Optional;
 
 @Repository
@@ -28,6 +29,9 @@ public interface UserRepository extends JpaRepository<User, Long> {
 
     @EntityGraph(attributePaths = {"roles"})
     Page<User> findByRoles_Name(RoleType roleName, Pageable pageable);
+
+    @EntityGraph(attributePaths = {"roles"})
+    List<User> findByRoles_Name(RoleType roleName);
 
     @Override
     @EntityGraph(attributePaths = {"roles"})

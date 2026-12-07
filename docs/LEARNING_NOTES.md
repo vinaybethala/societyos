@@ -216,3 +216,63 @@
 - **ACID Transactions & Propagation:** Isolation levels (`READ_COMMITTED` vs `REPEATABLE_READ` in MySQL InnoDB) and `@Transactional` rollback rules.
 - **Cron Expressions in Spring:** 6-field Spring cron syntax (`second minute hour day-of-month month day-of-week`).
 - **Optimistic Locking Flow:** How `@Version` detects lost updates without database deadlocks.
+
+---
+
+## Phase 4: Complaint Tickets with SLA, Audit History & Escalation Job
+
+### 1. What Was Built and Key Design Decisions
+
+#### A. Priority-Driven SLA Calculation & Escalation Scheduler
+- **Decision:** Embedded SLA duration (`slaHours`) directly inside the `ComplaintPriority` enum (`EMERGENCY=2h`, `HIGH=4h`, `MEDIUM=24h`, `LOW=72h`) and persisted `sla_due_at` at ticket creation time.
+  * **Why:** Storing `sla_due_at` as a concrete `TIMESTAMP` (rather than recalculating `created_at + priority.hours` on every read) allows the database to index `(sla_due_at, status)` (`idx_complaints_sla`). The escalation job runs an index-backed range query (`WHERE status IN ('OPEN','ASSIGNED','IN_PROGRESS') AND sla_breached = false AND sla_due_at < NOW()`), which remains fast even with hundreds of thousands of historical closed tickets.
+  * **Alternative considered:** External SLA configuration table. Enum-backed defaults are clean and deterministic; if per-category SLAs are needed later, a lookup table can override `priority.getSlaHours()` without changing the `sla_due_at` schema.
+
+#### B. Finite State Machine (Validated Transitions) on `ComplaintStatus`
+- **Decision:** Defined `allowedTransitions()` directly on `ComplaintStatus` using `EnumSet` (`OPEN -> ASSIGNED/IN_PROGRESS/ESCALATED`, `ASSIGNED -> IN_PROGRESS/RESOLVED/ESCALATED`, `IN_PROGRESS -> RESOLVED/ESCALATED`, `ESCALATED -> ASSIGNED/IN_PROGRESS/RESOLVED`, `RESOLVED -> CLOSED`, `CLOSED -> {}`).
+  * **Why:** Prevents illegal workflow jumps (e.g., jumping straight from `OPEN` to `CLOSED`, or reopening a `CLOSED` ticket). Enforcing transitions inside the domain enum guarantees consistent rules across services and tests, while role checks in `ComplaintServiceImpl` ensure only admins can resolve tickets and residents can only close/rate their own resolved tickets.
+
+#### C. Append-Only Audit Trail (`complaint_history`)
+- **Decision:** Every state change (ticket creation, vendor assignment, manual status transition, and automated SLA escalation) writes an immutable `ComplaintHistory` row capturing `fromStatus`, `toStatus`, `changedBy`, `remarks`, and `createdAt`.
+  * **Why:** Residents and society management need full accountability—knowing *who* escalated, assigned, or resolved a ticket and *when*. Like `Payment`, `ComplaintHistory` does not extend `BaseEntity` because audit rows are immutable (no `updated_at` column).
+
+#### D. Vendor Metrics Consistency (`averageRating` & `totalJobsCompleted`)
+- **Decision:** Computed `vendor.averageRating` via JPQL `AVG(c.residentRating)` across all rated complaints assigned to that vendor, and synced `totalJobsCompleted` via `countByAssignedVendorIdAndStatusIn(vendorId, {RESOLVED, CLOSED})`.
+  * **Why:** Incremental averaging (`(oldAvg * n + newRating) / (n + 1)`) accumulates floating-point rounding drift and can go out of sync under concurrent ratings. Querying `AVG(...)` and `COUNT(...)` inside the transaction guarantees exact, drift-free metrics.
+
+#### E. Asynchronous Admin Alerting (`@Async`)
+- **Decision:** Used Spring `@Async` on `EmailNotificationServiceImpl.sendSlaBreachAlert(...)` with `ObjectProvider<JavaMailSender>` and graceful `MailException` handling.
+  * **Why:** SMTP network calls are slow (hundreds of milliseconds to seconds). Running email dispatch asynchronously on a background thread pool ensures the scheduler/API thread commits its database transaction promptly without blocking on mail server latency.
+
+---
+
+### 2. Five Likely Interview Questions with Model Answers
+
+#### Q1: How did you design the SLA breach query so it scales when the `complaints` table grows to millions of rows?
+> **Answer:** We created a composite B-Tree index `idx_complaints_sla ON complaints (sla_due_at, status)` and stored `sla_due_at` concretely at ticket creation. The escalation scheduler queries only active statuses (`OPEN`, `ASSIGNED`, `IN_PROGRESS`) with `sla_breached = false` and `sla_due_at < now`. Because `sla_due_at` and `status` are indexed together and `sla_breached` prevents re-scanning already-escalated tickets, MySQL avoids full table scans.
+
+#### Q2: Why use an explicit State Machine (`canTransitionTo`) instead of `if/else` checks scattered across controllers?
+> **Answer:** Scattering `if (status == ...)` checks across controllers creates duplicate logic and bugs when a new state (like `ESCALATED`) is added. Encapsulating transitions inside `ComplaintStatus.allowedTransitions()` with `EnumSet` keeps the state transition graph in one cohesive place, is trivial to unit test, and ensures every entry point (API or scheduler) obeys the exact same workflow invariants.
+
+#### Q3: What are the pitfalls of Spring's `@Async` annotation you need to watch out for?
+> **Answer:**
+> 1. **Self-invocation:** Like `@Transactional`, `@Async` works via Spring AOP proxies. Calling an `@Async` method from within the same bean runs synchronously on the caller thread.
+> 2. **Transaction visibility:** If a `@Transactional` service triggers an `@Async` method *before* the outer transaction commits, the async thread might query the DB before the new row is visible! (In Phase 4 we pass the `List<Complaint>` or trigger after save; in high-scale systems we use `@TransactionalEventListener(phase = TransactionPhase.AFTER_COMMIT)`).
+> 3. **Unbounded queues / thread exhaustion:** By default Spring uses `SimpleAsyncTaskExecutor` or a single-threaded pool if not customized—production apps configure a bounded `ThreadPoolTaskExecutor`.
+
+#### Q4: How do you prevent a resident from submitting multiple ratings to artificially inflate a vendor's score?
+> **Answer:**
+> 1. We verify ticket ownership (`verifyComplaintOwnership` using JWT `userId`).
+> 2. We require `status == RESOLVED || status == CLOSED`.
+> 3. We check `if (complaint.getResidentRating() != null)` and throw `409 Conflict`, backed by `@Version` optimistic locking on `Complaint` so two simultaneous `POST /rate` requests cannot both pass the null check.
+
+#### Q5: Why does `complaint_history` store `from_status`, `to_status`, and `changed_by_user_id` instead of just updating a `last_updated_by` column on `complaints`?
+> **Answer:** A `last_updated_by` column overwrites prior actors and loses the timeline of how long a ticket spent in `OPEN` vs `ASSIGNED` vs `IN_PROGRESS`. An append-only `complaint_history` table preserves the complete lifecycle audit trail for compliance, dispute resolution, and SLA turnaround analytics.
+
+---
+
+### 3. Core Concepts to Revise for Interviews
+- **Composite Indexes & Leftmost Prefix Rule:** Why column order in `(sla_due_at, status)` vs `(status, sla_due_at)` matters for equality vs range predicates (`status IN (...)` + `sla_due_at < ?`).
+- **State Machine Pattern in Java:** Using Java `enum` + `EnumSet` for clean workflow validation.
+- **Spring `@Async` & AOP Proxies:** Self-invocation caveats, `Future`/`CompletableFuture` return types, and custom `AsyncUncaughtExceptionHandler`.
+- **Database Aggregation vs Denormalization:** Computing `AVG` on demand vs storing materialized `average_rating` on `vendors`.

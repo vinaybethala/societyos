@@ -66,6 +66,13 @@ societyos:
     monthly-cron: ${BILLING_MONTHLY_CRON:0 0 1 1 * ?}
     overdue-cron: ${BILLING_OVERDUE_CRON:0 5 0 * * ?}
 
+  complaints:
+    sla-check-cron: ${COMPLAINT_SLA_CHECK_CRON:0 */15 * * * ?}
+
+  mail:
+    enabled: ${MAIL_ENABLED:true}
+    from: ${MAIL_FROM:noreply@societyos.com}
+
 springdoc:
   api-docs:
     path: /v3/api-docs

@@ -32,3 +32,6 @@ societyos:
     admin:
       enabled: false # Handled via V2 or manual test setup
 
+  mail:
+    enabled: false
+
