@@ -400,3 +400,55 @@ Every index in [V1__init_schema.sql](file:///c:/Users/BETHALA%20VINAY/OneDrive/D
 - **`open-in-view=false`:** Why Spring Boot warns when `OSIV` is enabled and why disabling it forces clean service/repository boundaries.
 - **Database Aggregation vs In-Memory Aggregation:** `COUNT`/`SUM` in SQL vs `.stream().filter().count()` in Java.
 - **Code Coverage Metrics:** Line coverage vs branch coverage in JaCoCo and why meaningful assertions matter more than chasing 100%.
+
+---
+
+## Phase 7: Dockerization, GitHub Actions CI, Testcontainers, Demo Seeding & Docs
+
+### 1. What Was Built and Key Design Decisions
+
+#### A. Multi-Stage Docker Build & Non-Root Runtime (`Dockerfile`)
+- **Decision:** Used a two-stage `Dockerfile`:
+  * Stage 1 (`maven:3.9.9-eclipse-temurin-21-alpine`) caches Maven dependencies (`dependency:go-offline`) before copying `src/`, then compiles the executable Spring Boot fat JAR.
+  * Stage 2 (`eclipse-temurin:21-jre-alpine`) copies only `app.jar` into a minimal JRE image and switches to a dedicated non-root user (`societyos`).
+  * **Why:** Separating build tools (Maven, JDK compiler, source code) from the runtime container cuts image size dramatically (smaller attack surface, faster pulls) and prevents container breakout privilege escalation by avoiding running Java as `root`. Adding `-XX:+UseContainerSupport -XX:MaxRAMPercentage=75.0` ensures the JVM respects Docker cgroup memory limits rather than host RAM.
+
+#### B. Docker Compose Orchestration with Healthchecks (`docker-compose.yml`)
+- **Decision:** Configured `app` with `depends_on: mysql: condition: service_healthy`.
+  * **Why:** `depends_on` without a `healthcheck` only waits for the MySQL container process to *start*, not for InnoDB + TCP port `3306` to accept connections—causing Spring Boot + Flyway to crash on first boot. Running `mysqladmin ping` in the healthcheck guarantees MySQL is ready before `societyos-app` connects.
+  * **MailHog:** Captures all `@Async` SMTP emails locally on port `1025` and exposes an inbox web UI on `http://localhost:8025` with zero external SMTP credentials.
+
+#### C. Real MySQL 8 Testing with Testcontainers (`MySqlFlywayIntegrationTest`)
+- **Decision:** Added `MySqlFlywayIntegrationTest` using `@Testcontainers(disabledWithoutDocker = true)` with `mysql:8.0` and `@DynamicPropertySource`.
+  * **Why:** H2 (`MODE=MySQL`) is super fast for rapid local test loops, but subtle dialect differences exist (e.g., `ALTER TABLE ... MODIFY COLUMN`, locking semantics, date/timestamp behavior). Testcontainers runs Flyway migrations (`V1`–`V3`) and Hibernate `ddl-auto=validate` against genuine MySQL 8 in Docker (and automatically in GitHub Actions CI).
+
+#### D. Ordered & Idempotent Demo Data Seeding (`@Order`)
+- **Decision:** Annotated `AdminUserSeeder` with `@Order(1)` and `DemoDataSeeder` with `@Order(2)`, gated behind `SEED_DEMO_ENABLED` (default `false` in `application.yml`, `true` in `docker-compose.yml`), checking `blockRepository.count() > 0` before seeding.
+  * **Why:** Ordering guarantees `ROLE_ADMIN` and baseline roles exist before demo residents/flats are inserted, and gating by config keeps production deployments clean while giving Docker Compose / evaluators an immediately testable environment.
+
+---
+
+### 2. Five Likely Interview Questions with Model Answers
+
+#### Q1: Why use a multi-stage Dockerfile instead of building directly inside a single `eclipse-temurin:21-jdk` image?
+> **Answer:** A single-stage image leaves the JDK compiler, Maven binary, `~/.m2` dependency cache, and raw `.java` source files inside the production container—bloating the image from ~200 MB to >800 MB and increasing the security vulnerability surface. A multi-stage build uses the JDK + Maven only in the builder stage and copies just the compiled `app.jar` into a slim JRE-only runtime stage running as a non-root user.
+
+#### Q2: Why is `depends_on: service_healthy` better than plain `depends_on` in Docker Compose?
+> **Answer:** Plain `depends_on` only orders container startup; MySQL takes several seconds after PID 1 starts to initialize data directories and open port `3306`. Without `condition: service_healthy` backed by `mysqladmin ping`, the Spring Boot app starts prematurely, fails its HikariCP/Flyway connection check, and exits.
+
+#### Q3: What is the benefit of Testcontainers over H2 in-memory databases for integration tests?
+> **Answer:** H2 is an approximation—even in `MODE=MySQL`, it behaves differently on SQL syntax (`MODIFY COLUMN`, JSON functions, `ON UPDATE CURRENT_TIMESTAMP`, isolation levels, deadlocks). Testcontainers spins up a real `mysql:8.0` Docker container during the test lifecycle so our Flyway migrations, indexes, and JPA queries are verified against the exact database engine used in production.
+
+#### Q4: How do you ensure no secrets (DB passwords, JWT keys) are leaked into Git?
+> **Answer:** All sensitive settings in `application.yml` and `docker-compose.yml` are externalized using environment variable placeholders (`${JWT_SECRET:...}`, `${DB_PASSWORD:...}`), `.env` and `.env.*` are listed in `.gitignore`, and only `.env.example` with dummy placeholder values is committed. In production/CI, secrets are injected via GitHub Actions Secrets, Kubernetes Secrets, or AWS Secrets Manager.
+
+#### Q5: What does your GitHub Actions CI pipeline verify on every push and pull request?
+> **Answer:** On every push or PR to `main`, `.github/workflows/ci.yml` checks out the code, provisions Temurin JDK 21 with Maven dependency caching, executes `mvn -B verify` (which compiles Java 21, runs unit tests, MockMvc integration tests, Testcontainers MySQL 8 + Flyway validation, and packages the JAR), and uploads the JaCoCo coverage report artifact.
+
+---
+
+### 3. Core Concepts to Revise for Interviews
+- **Docker Layer Caching:** Why `COPY pom.xml` + `mvn dependency:go-offline` comes *before* `COPY src` in `Dockerfile`.
+- **12-Factor App Config:** Separating code from environment configuration (`application.yml` + env vars).
+- **Test Pyramid:** Fast unit tests (Mockito) at the base, MockMvc + H2 for quick API/RBAC checks, and Testcontainers (MySQL 8) for DB/migration fidelity.
+- **CI/CD Best Practices:** Deterministic builds (`mvn -B verify`), artifact archiving, and fail-fast PR gates.

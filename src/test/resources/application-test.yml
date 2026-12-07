@@ -31,6 +31,8 @@ societyos:
   seed:
     admin:
       enabled: false # Handled via V2 or manual test setup
+    demo:
+      enabled: false
 
   mail:
     enabled: false

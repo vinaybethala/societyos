@@ -1,0 +1,332 @@
+@baseUrl = http://localhost:8080/api/v1
+
+### ============================================================
+### 1. AUTHENTICATION & USERS
+### ============================================================
+
+### Login as Seeded Admin
+# @name adminLogin
+POST {{baseUrl}}/auth/login
+Content-Type: application/json
+
+{
+  "usernameOrEmail": "admin@societyos.com",
+  "password": "Admin@123"
+}
+
+###
+@adminToken = {{adminLogin.response.body.accessToken}}
+
+### Login as Demo Resident (when SEED_DEMO_ENABLED=true)
+# @name residentLogin
+POST {{baseUrl}}/auth/login
+Content-Type: application/json
+
+{
+  "usernameOrEmail": "resident@societyos.com",
+  "password": "Resident@123"
+}
+
+###
+@residentToken = {{residentLogin.response.body.accessToken}}
+
+### Login as Demo Security (when SEED_DEMO_ENABLED=true)
+# @name securityLogin
+POST {{baseUrl}}/auth/login
+Content-Type: application/json
+
+{
+  "usernameOrEmail": "security@societyos.com",
+  "password": "Security@123"
+}
+
+###
+@securityToken = {{securityLogin.response.body.accessToken}}
+
+### Register a New Resident
+POST {{baseUrl}}/auth/register
+Content-Type: application/json
+
+{
+  "username": "priya_nair",
+  "email": "priya.nair@example.com",
+  "password": "Password@123",
+  "fullName": "Priya Nair",
+  "phone": "+919876543211",
+  "role": "ROLE_RESIDENT"
+}
+
+### Get Current User Profile
+GET {{baseUrl}}/auth/me
+Authorization: Bearer {{residentToken}}
+
+### List All Users (Admin Only)
+GET {{baseUrl}}/users?page=0&size=10
+Authorization: Bearer {{adminToken}}
+
+
+### ============================================================
+### 2. SOCIETY STRUCTURE & VENDORS
+### ============================================================
+
+### Create Block (Admin)
+POST {{baseUrl}}/blocks
+Authorization: Bearer {{adminToken}}
+Content-Type: application/json
+
+{
+  "name": "Tower C",
+  "description": "North Wing Luxury Residences",
+  "totalFloors": 15
+}
+
+### List Blocks
+GET {{baseUrl}}/blocks
+Authorization: Bearer {{residentToken}}
+
+### Create Flat (Admin)
+POST {{baseUrl}}/flats
+Authorization: Bearer {{adminToken}}
+Content-Type: application/json
+
+{
+  "blockId": 1,
+  "flatNumber": "A-103",
+  "floorNumber": 1,
+  "flatType": "TWO_BHK"
+}
+
+### List Flats with Filters
+GET {{baseUrl}}/flats?blockId=1&page=0&size=20&sort=flatNumber,asc
+Authorization: Bearer {{adminToken}}
+
+### Assign Resident to Flat (Admin)
+POST {{baseUrl}}/residents/assign
+Authorization: Bearer {{adminToken}}
+Content-Type: application/json
+
+{
+  "userId": 2,
+  "flatId": 2,
+  "residentType": "TENANT",
+  "moveInDate": "2026-12-01",
+  "isPrimaryContact": true
+}
+
+### Get My Flats (Resident)
+GET {{baseUrl}}/residents/my-flats
+Authorization: Bearer {{residentToken}}
+
+### Create Vendor (Admin)
+POST {{baseUrl}}/vendors
+Authorization: Bearer {{adminToken}}
+Content-Type: application/json
+
+{
+  "name": "CoolAir HVAC Services",
+  "serviceType": "APPLIANCE_REPAIR",
+  "phone": "+919800000222",
+  "email": "coolair@example.com"
+}
+
+### List Active Plumbers
+GET {{baseUrl}}/vendors?serviceType=PLUMBER&status=ACTIVE
+Authorization: Bearer {{residentToken}}
+
+
+### ============================================================
+### 3. MAINTENANCE BILLING & PAYMENTS
+### ============================================================
+
+### Upsert Maintenance Plan (Admin)
+POST {{baseUrl}}/billing-plans
+Authorization: Bearer {{adminToken}}
+Content-Type: application/json
+
+{
+  "flatType": "TWO_BHK",
+  "monthlyAmount": 3500.00,
+  "dueDayOfMonth": 5,
+  "lateFeeAmount": 250.00,
+  "lateFeeGraceDays": 5,
+  "active": true
+}
+
+### Generate Monthly Invoices (Admin, Idempotent)
+POST {{baseUrl}}/invoices/generate-monthly?billingMonth=2026-12
+Authorization: Bearer {{adminToken}}
+
+### View My Invoices (Resident)
+GET {{baseUrl}}/invoices/my-invoices?page=0&size=10
+Authorization: Bearer {{residentToken}}
+
+### Pay Invoice with Idempotency-Key (Resident)
+POST {{baseUrl}}/invoices/1/pay
+Authorization: Bearer {{residentToken}}
+Idempotency-Key: pay-inv-1-attempt-001
+Content-Type: application/json
+
+{
+  "amount": 3500.00,
+  "paymentMethod": "MOCK_UPI"
+}
+
+### Monthly Collection Report (Admin)
+GET {{baseUrl}}/reports/collections?month=2026-12
+Authorization: Bearer {{adminToken}}
+
+### Defaulters Report (Admin)
+GET {{baseUrl}}/reports/defaulters
+Authorization: Bearer {{adminToken}}
+
+
+### ============================================================
+### 4. COMPLAINTS & SLA WORKFLOW
+### ============================================================
+
+### Raise Complaint (Resident)
+POST {{baseUrl}}/complaints
+Authorization: Bearer {{residentToken}}
+Content-Type: application/json
+
+{
+  "flatId": 1,
+  "category": "PLUMBING",
+  "priority": "HIGH",
+  "title": "Kitchen sink pipe leakage",
+  "description": "Water is dripping continuously under the kitchen sink cabinet."
+}
+
+### Assign Vendor to Complaint (Admin)
+PATCH {{baseUrl}}/complaints/1/assign
+Authorization: Bearer {{adminToken}}
+Content-Type: application/json
+
+{
+  "vendorId": 1,
+  "remarks": "Assigned Ramesh Plumbing for urgent inspection"
+}
+
+### Update Complaint Status -> IN_PROGRESS (Admin)
+PATCH {{baseUrl}}/complaints/1/status
+Authorization: Bearer {{adminToken}}
+Content-Type: application/json
+
+{
+  "status": "IN_PROGRESS",
+  "remarks": "Plumber is replacing the damaged angle valve"
+}
+
+### Update Complaint Status -> RESOLVED (Admin)
+PATCH {{baseUrl}}/complaints/1/status
+Authorization: Bearer {{adminToken}}
+Content-Type: application/json
+
+{
+  "status": "RESOLVED",
+  "remarks": "Replaced valve and verified zero leakage"
+}
+
+### Close Complaint (Resident)
+PATCH {{baseUrl}}/complaints/1/status
+Authorization: Bearer {{residentToken}}
+Content-Type: application/json
+
+{
+  "status": "CLOSED",
+  "remarks": "Confirmed working properly"
+}
+
+### Rate Resolution 1-5 (Resident)
+POST {{baseUrl}}/complaints/1/rate
+Authorization: Bearer {{residentToken}}
+Content-Type: application/json
+
+{
+  "rating": 5,
+  "feedback": "Very fast and clean repair!"
+}
+
+### View Complaint Audit History
+GET {{baseUrl}}/complaints/1/history
+Authorization: Bearer {{residentToken}}
+
+
+### ============================================================
+### 5. VISITOR MANAGEMENT
+### ============================================================
+
+### Pre-Approve Visitor (Resident)
+# @name preApprove
+POST {{baseUrl}}/visitors/pre-approve
+Authorization: Bearer {{residentToken}}
+Content-Type: application/json
+
+{
+  "flatId": 1,
+  "visitorName": "Rohan Kapoor",
+  "visitorPhone": "+919811122334",
+  "visitorType": "GUEST",
+  "validFrom": "2026-12-07T14:00:00",
+  "validTo": "2026-12-07T22:00:00",
+  "remarks": "Evening visit"
+}
+
+###
+@passCode = {{preApprove.response.body.passCode}}
+
+### Gate Verify & Check-In (Security)
+POST {{baseUrl}}/visitors/verify-and-checkin
+Authorization: Bearer {{securityToken}}
+Content-Type: application/json
+
+{
+  "passCode": "{{passCode}}",
+  "flatId": 1,
+  "remarks": "Verified at Gate 1"
+}
+
+### Gate Check-Out (Security)
+PATCH {{baseUrl}}/visitors/1/check-out
+Authorization: Bearer {{securityToken}}
+
+### Log Walk-In Visitor (Security)
+POST {{baseUrl}}/visitors/walk-in
+Authorization: Bearer {{securityToken}}
+Content-Type: application/json
+
+{
+  "flatId": 1,
+  "visitorName": "BlueDart Courier",
+  "visitorPhone": "+919822233445",
+  "visitorType": "DELIVERY",
+  "remarks": "Package at Main Gate"
+}
+
+### Approve Walk-In Visitor (Resident)
+PATCH {{baseUrl}}/visitors/2/decision
+Authorization: Bearer {{residentToken}}
+Content-Type: application/json
+
+{
+  "approved": true,
+  "validHours": 2,
+  "remarks": "Please allow delivery"
+}
+
+### Search Visitor Log (Security / Admin)
+GET {{baseUrl}}/visitors?flatId=1&page=0&size=20
+Authorization: Bearer {{securityToken}}
+
+
+### ============================================================
+### 6. DASHBOARDS
+### ============================================================
+
+### Admin Dashboard
+GET {{baseUrl}}/dashboard/admin
+Authorization: Bearer {{adminToken}}
+
+### Resident Dashboard
+GET {{baseUrl}}/dashboard/resident
+Authorization: Bearer {{residentToken}}

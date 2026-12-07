@@ -32,7 +32,10 @@ out/
 ### VS Code ###
 .vscode/
 
-### OS / Temp ###
+### OS / Temp / Env ###
+.env
+.env.*
+!.env.example
 .DS_Store
 Thumbs.db
 *.log

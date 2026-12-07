@@ -175,7 +175,7 @@ erDiagram
     VISITORS {
         bigint id PK
         bigint flat_id FK
-        bigint approved_by_user_id FK
+        bigint approved_by_user_id FK "Nullable until resident approves walk-in"
         varchar visitor_name
         varchar visitor_phone
         varchar visitor_type "GUEST, DELIVERY, CAB, SERVICE, OTHER"
