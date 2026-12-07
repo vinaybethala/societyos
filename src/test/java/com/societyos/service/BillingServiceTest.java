@@ -56,6 +56,9 @@ class BillingServiceTest {
     @Mock
     private UserRepository userRepository;
 
+    @Mock
+    private NotificationService notificationService;
+
     @InjectMocks
     private BillingServiceImpl billingService;
 

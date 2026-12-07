@@ -18,6 +18,7 @@ import com.societyos.repository.ResidentRepository;
 import com.societyos.repository.UserRepository;
 import com.societyos.repository.VisitorRepository;
 import com.societyos.security.SecurityUtils;
+import com.societyos.service.NotificationService;
 import com.societyos.service.VisitorService;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -42,15 +43,18 @@ public class VisitorServiceImpl implements VisitorService {
     private final FlatRepository flatRepository;
     private final ResidentRepository residentRepository;
     private final UserRepository userRepository;
+    private final NotificationService notificationService;
 
     public VisitorServiceImpl(VisitorRepository visitorRepository,
                               FlatRepository flatRepository,
                               ResidentRepository residentRepository,
-                              UserRepository userRepository) {
+                              UserRepository userRepository,
+                              NotificationService notificationService) {
         this.visitorRepository = visitorRepository;
         this.flatRepository = flatRepository;
         this.residentRepository = residentRepository;
         this.userRepository = userRepository;
+        this.notificationService = notificationService;
     }
 
     @Override
@@ -141,6 +145,12 @@ public class VisitorServiceImpl implements VisitorService {
         log.info("Visitor id={} passCode={} checked in at flatId={} by security guardId={}",
                 saved.getId(), normalizedCode, visitor.getFlat().getId(), guard.getId());
 
+        Flat flat = visitor.getFlat();
+        String flatLabel = (flat.getBlock() != null ? flat.getBlock().getName() + " " : "") + flat.getFlatNumber();
+        notificationService.sendVisitorArrivalNotification(
+                flat.getId(), flatLabel, saved.getVisitorName(),
+                saved.getVisitorType().name(), saved.getStatus(), saved.getPassCode());
+
         return VisitorResponse.fromEntity(saved);
     }
 
@@ -194,6 +204,11 @@ public class VisitorServiceImpl implements VisitorService {
         Visitor saved = visitorRepository.save(visitor);
         log.info("Logged walk-in visitor id={} for flatId={} awaiting resident approval (guardId={})",
                 saved.getId(), flat.getId(), guard.getId());
+
+        String flatLabel = (flat.getBlock() != null ? flat.getBlock().getName() + " " : "") + flat.getFlatNumber();
+        notificationService.sendVisitorArrivalNotification(
+                flat.getId(), flatLabel, saved.getVisitorName(),
+                saved.getVisitorType().name(), saved.getStatus(), saved.getPassCode());
 
         return VisitorResponse.fromEntity(saved);
     }

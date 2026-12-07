@@ -51,5 +51,7 @@ public interface InvoiceRepository extends JpaRepository<Invoice, Long> {
     @EntityGraph(attributePaths = {"flat", "flat.block", "maintenancePlan"})
     List<Invoice> findByBillingMonth(String billingMonth);
 
+    List<Invoice> findByStatusInAndFlatIdIn(Collection<InvoiceStatus> statuses, Collection<Long> flatIds);
+
     long countByStatusInAndFlatIdIn(Collection<InvoiceStatus> statuses, Collection<Long> flatIds);
 }

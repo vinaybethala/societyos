@@ -22,6 +22,8 @@ public interface FlatRepository extends JpaRepository<Flat, Long> {
 
     long countByBlockId(Long blockId);
 
+    long countByStatus(FlatStatus status);
+
     @EntityGraph(attributePaths = {"block"})
     List<Flat> findByBlockId(Long blockId);
 

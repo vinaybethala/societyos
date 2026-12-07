@@ -10,6 +10,7 @@ import com.societyos.exception.ResourceNotFoundException;
 import com.societyos.repository.*;
 import com.societyos.security.SecurityUtils;
 import com.societyos.service.BillingService;
+import com.societyos.service.NotificationService;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.data.domain.Page;
@@ -39,19 +40,22 @@ public class BillingServiceImpl implements BillingService {
     private final ResidentRepository residentRepository;
     private final PaymentRepository paymentRepository;
     private final UserRepository userRepository;
+    private final NotificationService notificationService;
 
     public BillingServiceImpl(InvoiceRepository invoiceRepository,
                               MaintenancePlanRepository planRepository,
                               FlatRepository flatRepository,
                               ResidentRepository residentRepository,
                               PaymentRepository paymentRepository,
-                              UserRepository userRepository) {
+                              UserRepository userRepository,
+                              NotificationService notificationService) {
         this.invoiceRepository = invoiceRepository;
         this.planRepository = planRepository;
         this.flatRepository = flatRepository;
         this.residentRepository = residentRepository;
         this.paymentRepository = paymentRepository;
         this.userRepository = userRepository;
+        this.notificationService = notificationService;
     }
 
     @Override
@@ -100,6 +104,10 @@ public class BillingServiceImpl implements BillingService {
 
             invoiceRepository.save(invoice);
             created++;
+
+            String flatLabel = (flat.getBlock() != null ? flat.getBlock().getName() + " " : "") + flat.getFlatNumber();
+            notificationService.sendInvoiceGeneratedNotification(
+                    flat.getId(), flatLabel, invoiceNumber, monthStr, plan.getMonthlyAmount(), dueDate);
         }
 
         log.info("Monthly billing generation for {}: evaluated={}, created={}, skippedAlreadyBilled={}, skippedNoPlan={}",
@@ -253,6 +261,9 @@ public class BillingServiceImpl implements BillingService {
         Payment savedPayment = paymentRepository.save(payment);
         log.info("Processed payment id={} ref={} amount={} for invoice id={} (new status={})",
                 savedPayment.getId(), reference, request.amount(), invoice.getId(), invoice.getStatus());
+
+        notificationService.sendPaymentReceivedNotification(
+                currentUserId, invoice.getInvoiceNumber(), reference, request.amount(), invoice.getStatus().name());
 
         return PaymentResponse.fromEntity(savedPayment);
     }

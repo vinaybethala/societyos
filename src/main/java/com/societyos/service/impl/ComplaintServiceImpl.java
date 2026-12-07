@@ -124,6 +124,10 @@ public class ComplaintServiceImpl implements ComplaintService {
                 : "Assigned to vendor: " + vendor.getName() + " (" + vendor.getServiceType() + ")";
         recordHistory(saved, adminUser, currentStatus, ComplaintStatus.ASSIGNED, remarks);
 
+        notificationService.sendComplaintStatusChangedNotification(
+                saved.getCreatedBy().getId(), saved.getId(), saved.getTitle(),
+                currentStatus, ComplaintStatus.ASSIGNED, remarks);
+
         log.info("Assigned vendor id={} to complaint id={} ({} -> ASSIGNED)",
                 vendor.getId(), complaintId, currentStatus);
 
@@ -179,6 +183,10 @@ public class ComplaintServiceImpl implements ComplaintService {
                 ? request.remarks().trim()
                 : "Status changed from " + fromStatus + " to " + targetStatus;
         recordHistory(saved, actor, fromStatus, targetStatus, remarks);
+
+        notificationService.sendComplaintStatusChangedNotification(
+                saved.getCreatedBy().getId(), saved.getId(), saved.getTitle(),
+                fromStatus, targetStatus, remarks);
 
         log.info("Updated complaint id={} status: {} -> {}", complaintId, fromStatus, targetStatus);
         return ComplaintResponse.fromEntity(saved);

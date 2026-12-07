@@ -329,3 +329,74 @@
 - **Cryptographic Randomness (`SecureRandom` vs `Random`)** and human-friendly encoding (omitting ambiguous characters `0/O`, `1/I`).
 - **Dynamic Queries in Spring Data JPA:** JPQL optional parameters vs JPA `Specification` / Criteria API vs QueryDSL.
 - **Role-Based vs Resource-Based (Ownership) Authorization:** `@PreAuthorize("hasRole('RESIDENT')")` checks *role*, while `verifyFlatResidentOrAdmin` checks *resource ownership* (IDOR prevention).
+
+---
+
+## Phase 6: Async Notifications, Dashboards, Pagination Polish & Index Review
+
+### 1. What Was Built and Key Design Decisions
+
+#### A. Complete Event-Driven Async Notifications (`@Async` + `ThreadPoolTaskExecutor`)
+- **Decision:** Configured a bounded `ThreadPoolTaskExecutor` (`AsyncConfig`: `corePoolSize=4`, `maxPoolSize=8`, `queueCapacity=100`, `societyos-async-` thread prefix) plus an `AsyncUncaughtExceptionHandler`, and wired `NotificationService` across all 5 core domain events:
+  1. **Invoice Generated** (`BillingServiceImpl.generateMonthlyInvoices`)
+  2. **Payment Received** (`BillingServiceImpl.payInvoice`)
+  3. **Complaint Status Changed** (`ComplaintServiceImpl.assignVendor`, `updateStatus`)
+  4. **SLA Breach Escalation** (`ComplaintServiceImpl.escalateBreachedSlas`)
+  5. **Visitor Arrival / Walk-In Alert** (`VisitorServiceImpl.verifyAndCheckIn`, `requestWalkInApproval`)
+- **Why scalar IDs/DTOs instead of JPA Entities in `@Async` methods:**
+  * Passing a Hibernate lazy-loaded entity (or `getReferenceById` proxy) into an `@Async` background thread causes `LazyInitializationException` once the caller's HTTP request transaction closes. Passing primitive IDs/Strings and fetching emails inside the async thread via `@EntityGraph`-annotated repository queries guarantees thread safety and zero lazy-loading failures.
+  * Using a bounded `ThreadPoolTaskExecutor` instead of Spring's default `SimpleAsyncTaskExecutor` prevents unbounded thread creation under heavy load (e.g., generating 5,000 monthly invoices at once).
+
+#### B. Role-Specific Dashboard Read APIs (`DashboardController`)
+- **Decision:** Exposed two read-only endpoints (`@Transactional(readOnly = true)`):
+  * `GET /api/v1/dashboard/admin` (`ROLE_ADMIN`): Pending complaints, SLA breach count, current month billing/collection/outstanding totals, open visitors (`PENDING_APPROVAL` + `CHECKED_IN`), and flat occupancy counts.
+  * `GET /api/v1/dashboard/resident` (`ROLE_RESIDENT`): Active flats count, total unpaid dues, unpaid/overdue invoice counts, open complaints count, and pending walk-in visitor approvals—all resolved strictly from the JWT `userId`.
+- **Performance Choice:** Used database-level `COUNT` queries (`countByStatusIn`, `countBySlaBreachedTrue`, `countByStatus`) and narrow filtered queries (`findByStatusInAndFlatIdIn`) rather than loading entire tables into Java collections.
+
+#### C. Stable JSON Pagination Serialization (`VIA_DTO`)
+- **Decision:** Enabled `@EnableSpringDataWebSupport(pageSerializationMode = VIA_DTO)` in `WebConfig`.
+  * **Why:** Serializing Spring Data's `PageImpl` directly triggers framework warnings because `PageImpl` exposes internal implementation fields whose JSON layout can change across Spring Data versions. `VIA_DTO` wraps results in `PagedModel` with a stable, documented `{ content, page }` JSON contract.
+
+#### D. Index Strategy Review (Which Indexes and Why)
+Every index in [V1__init_schema.sql](file:///c:/Users/BETHALA%20VINAY/OneDrive/Desktop/SocietyOS/src/main/resources/db/migration/V1__init_schema.sql) serves a specific query pattern:
+- `users (email)`, `users (username)`: Instant $O(\log N)$ lookup during login and uniqueness checks.
+- `flats (block_id, flat_number)` (`UNIQUE`): Enforces flat uniqueness per block and speeds up block-wise directory queries.
+- `residents (user_id)`, `residents (flat_id)`, `residents (status)`: Fast lookup of a resident's active flats (`/my-flats`, `/my-invoices`, `/dashboard/resident`) and active residents of a flat (notifications, walk-in checks).
+- `invoices (flat_id, billing_month)` (`UNIQUE`): Enforces billing idempotency and accelerates duplicate checks during monthly batch runs.
+- `invoices (status)`, `invoices (billing_month)`, `invoices (due_date)`: Powers monthly collection reports, overdue scheduler scans, and defaulters lists.
+- `payments (idempotency_key)` (`UNIQUE`), `payments (invoice_id)`: Guarantees $O(\log N)$ idempotency replay checks on `POST /pay`.
+- `complaints (sla_due_at, status)`: Composite index specifically backing the SLA escalation scheduler query (`status IN (...) AND sla_due_at < NOW()`).
+- `visitors (pass_code)` (`UNIQUE`), `visitors (flat_id)`, `visitors (status)`: Sub-millisecond gate pass lookup and filtered visitor log pagination.
+
+---
+
+### 2. Five Likely Interview Questions with Model Answers
+
+#### Q1: Why is passing JPA entities to an `@Async` method dangerous, and how did you avoid it?
+> **Answer:** An `@Async` method executes on a separate worker thread *after* the caller's Hibernate `Session` and `@Transactional` context may have closed. Any uninitialized lazy association (or `getReferenceById` proxy) accessed inside the async thread throws `LazyInitializationException`. We avoided this by passing only scalar identifiers and immutable values (like `flatId`, `userId`, `invoiceNumber`, `amount`) into `NotificationService`, and resolving recipient emails on the async thread via fresh `@EntityGraph` repository queries.
+
+#### Q2: Why should you configure a custom `ThreadPoolTaskExecutor` instead of relying on Spring Boot's default `@Async` executor?
+> **Answer:** If no custom executor is configured, Spring falls back to `SimpleAsyncTaskExecutor` (or a single/unbounded executor depending on configuration), which creates a brand-new OS thread for every task without reuse or queue bounds. During a monthly billing batch for 5,000 flats, spawning 5,000 threads simultaneously can exhaust memory (`OutOfMemoryError`). A bounded `ThreadPoolTaskExecutor` (`corePoolSize=4`, `maxPoolSize=8`, `queueCapacity=100`) reuses threads safely and caps concurrency.
+
+#### Q3: How does `@Transactional(readOnly = true)` optimize read endpoints like Dashboards?
+> **Answer:** Marking a service method `@Transactional(readOnly = true)`:
+> 1. Tells Hibernate to switch `FlushMode` to `MANUAL` and skip creating entity snapshot copies for dirty checking—saving memory and CPU on read-only queries.
+> 2. Sets `connection.setReadOnly(true)` on the JDBC driver, allowing MySQL/ProxySQL setups to route dashboard read traffic to read replicas instead of the primary write node.
+
+#### Q4: Why did you add `@EnableSpringDataWebSupport(pageSerializationMode = VIA_DTO)`?
+> **Answer:** Returning `org.springframework.data.domain.Page` (`PageImpl`) directly from a `@RestController` serializes Spring internal properties (`pageable.sort.empty`, etc.) and produces a startup warning in Spring Boot 3.3+. `VIA_DTO` configures Spring Data to serialize pages through `PagedModel`, giving frontend/API consumers a clean, stable `{ "content": [...], "page": { "size", "number", "totalElements", "totalPages" } }` JSON contract.
+
+#### Q5: How would you verify and fix a slow dashboard endpoint in production?
+> **Answer:**
+> 1. Enable Hibernate statistics / slow query logs (`EXPLAIN ANALYZE` in MySQL) to check whether queries use indexes or perform full table scans (`type = ALL`).
+> 2. Replace entity-loading queries with SQL `COUNT`/`SUM` aggregates or DTO projections.
+> 3. Ensure `spring.jpa.open-in-view=false` is set (already configured in `application.yml`) so accidental lazy loading in controllers fails fast in development rather than silently causing N+1 queries in production.
+> 4. Add short-TTL caching (e.g., Spring Cache + Redis) on admin aggregate metrics if traffic warrants it.
+
+---
+
+### 3. Core Concepts to Revise for Interviews
+- **Thread Pools (`ThreadPoolExecutor`):** `corePoolSize`, `maxPoolSize`, `queueCapacity`, and `RejectedExecutionHandler` behavior.
+- **`open-in-view=false`:** Why Spring Boot warns when `OSIV` is enabled and why disabling it forces clean service/repository boundaries.
+- **Database Aggregation vs In-Memory Aggregation:** `COUNT`/`SUM` in SQL vs `.stream().filter().count()` in Java.
+- **Code Coverage Metrics:** Line coverage vs branch coverage in JaCoCo and why meaningful assertions matter more than chasing 100%.

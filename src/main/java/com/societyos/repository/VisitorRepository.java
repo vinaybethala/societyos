@@ -45,4 +45,6 @@ public interface VisitorRepository extends JpaRepository<Visitor, Long> {
             Pageable pageable);
 
     long countByStatusIn(Collection<VisitorStatus> statuses);
+
+    long countByStatusInAndFlatIdIn(Collection<VisitorStatus> statuses, Collection<Long> flatIds);
 }

@@ -54,6 +54,9 @@ class VisitorServiceTest {
     @Mock
     private UserRepository userRepository;
 
+    @Mock
+    private NotificationService notificationService;
+
     @InjectMocks
     private VisitorServiceImpl visitorService;
 
