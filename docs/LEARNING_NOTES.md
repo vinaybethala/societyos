@@ -151,3 +151,68 @@
 - **Dirty Checking:** How Hibernate compares snapshot states at flush time and automatically issues SQL `UPDATE` without calling `save()`.
 - **Composite Unique Constraints:** `UNIQUE (block_id, flat_number)` preventing duplicate flats per tower at the database engine level.
 - **Spring Security Method Security:** `@PreAuthorize("hasRole('ADMIN')")` vs `@PreAuthorize("hasAnyRole('ADMIN', 'RESIDENT')")`.
+
+---
+
+## Phase 3: Maintenance Billing, Schedulers, Idempotent Payments & Financial Reports
+
+### 1. What Was Built and Key Design Decisions
+
+#### A. Idempotent Monthly Invoice Generation (Defense-in-Depth)
+- **Decision:** Combined a **code-level check** (`invoiceRepository.existsByFlatIdAndBillingMonth`) with a **database unique constraint** (`uk_invoices_flat_billing_month UNIQUE (flat_id, billing_month)`).
+  * **Why:** Scheduled batch jobs can run twice due to manual retries, server restarts, or clustered deployments. Checking in application code avoids unnecessary `INSERT` errors during normal re-runs, while the database unique constraint guarantees zero duplicate invoices even under concurrent race conditions across multiple app instances.
+  * **Due Date Edge Case:** Clamped `dueDayOfMonth` with `Math.min(plan.getDueDayOfMonth(), billingMonth.lengthOfMonth())` and constrained `dueDayOfMonth` between `1` and `28` so February or 30-day months never throw `DateTimeException`.
+
+#### B. Idempotent Payments & Optimistic Locking (`@Version`)
+- **Decision:** Required an `Idempotency-Key` HTTP header on `POST /api/v1/invoices/{id}/pay`, backed by a unique constraint `uk_payments_idempotency_key` in `payments`, plus JPA `@Version` optimistic locking on `Invoice`.
+  * **Why:** On mobile/web networks, a client might tap "Pay" twice or retry a timed-out request. With `Idempotency-Key`, the backend checks `paymentRepository.findByIdempotencyKey(...)` first. If the key matches the same invoice and user, it returns the previously created `PaymentResponse` without charging again. If the key was already used for a different invoice or user, it rejects with `409 Conflict`.
+  * **Optimistic vs Pessimistic Locking:** Using `@Version` on `Invoice` avoids holding row-level database locks (`SELECT ... FOR UPDATE`) during request processing. If two concurrent payments modify the same invoice simultaneously, Hibernate checks `WHERE id = ? AND version = ?`; the second transaction detects 0 updated rows, throws `OptimisticLockingFailureException`, rolls back cleanly, and `GlobalExceptionHandler` returns `409 Conflict`.
+
+#### C. Overdue Detection & Single-Application Late Fee
+- **Decision:** Separated `late_fee` from `base_amount` and tracked `late_fee_applied` boolean flag on `Invoice`.
+  * **Why:** Storing `base_amount`, `late_fee`, `total_amount`, and `late_fee_applied` makes financial audits transparent and ensures that re-running the daily `BillingScheduler` never compounds or double-applies the late fee.
+
+#### D. `Payment` Entity Mapping Alignment
+- **Decision:** `Payment` does not extend `BaseEntity` because the `payments` table is an append-only ledger (`created_at`, `paid_at`, no `updated_at` column).
+  * **Why:** Financial payment ledgers should be immutable (append-only). Mapping `BaseEntity` would require an unnecessary `updated_at` column or fail Hibernate's `ddl-auto=validate` check.
+
+#### E. Ownership Authorization & Batch Resident Lookup in Reports
+- **Decision:** Residents can only view or pay invoices for flats where they have an `ACTIVE` `Resident` record (`verifyInvoiceAccess`), verified strictly against `SecurityUtils.getCurrentUserId()` from the JWT. In `getDefaultersReport()`, active residents for all overdue flats are fetched in a single batch query (`findByFlatIdInAndStatus`) and grouped in memory to prevent N+1 queries.
+
+---
+
+### 2. Five Likely Interview Questions with Model Answers
+
+#### Q1: How do you design an idempotent payment API, and why is it critical in distributed systems?
+> **Answer:** Network failures happen after the server processes a payment but before the client receives the HTTP `200 OK` response. If the client retries, a naive `POST /pay` endpoint would charge the user twice.
+>
+> To make it idempotent:
+> 1. The client generates a unique UUID (`Idempotency-Key` header) per payment attempt and keeps the same key across retries.
+> 2. Inside a `@Transactional` boundary, the server checks if a `Payment` record with that `idempotency_key` already exists (enforced by a `UNIQUE` index in MySQL).
+> 3. If it exists for the same invoice and user, return the stored receipt immediately without mutating balances. If it was used for a different invoice/user, reject with `409 Conflict`.
+
+#### Q2: Explain Optimistic Locking vs. Pessimistic Locking in JPA. When would you choose each?
+> **Answer:**
+> - **Optimistic Locking (`@Version`):** Assumes conflicts are rare. No database lock is acquired during read. On `UPDATE`, Hibernate appends `AND version = <old_version>` and increments `version = version + 1`. If another transaction modified the row in between, `0` rows match and Hibernate throws `OptimisticLockingFailureException`. Best for high-read / low-contention flows like invoice payments or ticket updates.
+> - **Pessimistic Locking (`LockModeType.PESSIMISTIC_WRITE`):** Issues `SELECT ... FOR UPDATE`, locking the row in the database until the transaction commits. Best when contention on the exact same row is very high (e.g. flash-sale inventory deduction) and retry failures would be frequent, at the cost of reduced concurrency and potential deadlocks.
+
+#### Q3: Why did you use `BigDecimal` instead of `double` or `float` for invoice amounts and late fees?
+> **Answer:** `float` and `double` are binary floating-point types (IEEE 754) that cannot represent base-10 fractions like `0.10` or `0.01` exactly, leading to subtle rounding drift in financial sums (e.g., `0.1 + 0.2 = 0.30000000000000004`). `BigDecimal` stores exact base-10 digits paired with a fixed scale (`DECIMAL(10,2)` in MySQL), ensuring penny-accurate arithmetic for billing, payments, and financial reporting.
+
+#### Q4: How do `@Scheduled` cron jobs work in Spring Boot, and what happens if you run multiple instances of the app in production?
+> **Answer:** `@EnableScheduling` activates a `ScheduledAnnotationBeanPostProcessor` that runs `@Scheduled` methods on a background `TaskScheduler` thread pool (default pool size is 1 in Spring Boot).
+>
+> **Multi-instance caveat:** If 3 instances of SocietyOS run behind a load balancer, all 3 will fire the `@Scheduled` cron simultaneously!
+> - Our database unique constraint (`uk_invoices_flat_billing_month`) prevents duplicate rows even if multiple instances race.
+> - In production at scale, we also add a distributed lock library like **ShedLock** (backed by MySQL or Redis) so only one instance acquires the lock and executes the cron job per interval.
+
+#### Q5: Why should financial calculations use `InvoiceStatus` transitions inside `@Transactional` rather than separate API calls?
+> **Answer:** Recording a `Payment` row and updating `Invoice.paidAmount` / `Invoice.status` must be atomic (all-or-nothing). If saving the `Payment` succeeded and updating `Invoice` failed (or vice versa) without `@Transactional`, the database would enter an inconsistent state—a payment receipt would exist while the invoice still showed `PENDING`. `@Transactional` guarantees both statements commit together or roll back together on any runtime exception.
+
+---
+
+### 3. Core Concepts to Revise for Interviews
+- **Idempotency Keys & Safe Retries:** Why `GET`/`PUT`/`DELETE` are naturally idempotent while `POST` requires explicit idempotency keys.
+- **ACID Transactions & Propagation:** Isolation levels (`READ_COMMITTED` vs `REPEATABLE_READ` in MySQL InnoDB) and `@Transactional` rollback rules.
+- **Cron Expressions in Spring:** 6-field Spring cron syntax (`second minute hour day-of-month month day-of-week`).
+- **Optimistic Locking Flow:** How `@Version` detects lost updates without database deadlocks.

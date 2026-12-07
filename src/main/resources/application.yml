@@ -62,6 +62,10 @@ societyos:
       full-name: ${SEED_ADMIN_FULL_NAME:System Administrator}
       phone: ${SEED_ADMIN_PHONE:+919876543210}
 
+  billing:
+    monthly-cron: ${BILLING_MONTHLY_CRON:0 0 1 1 * ?}
+    overdue-cron: ${BILLING_OVERDUE_CRON:0 5 0 * * ?}
+
 springdoc:
   api-docs:
     path: /v3/api-docs

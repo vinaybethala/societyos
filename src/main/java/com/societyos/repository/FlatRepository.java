@@ -27,6 +27,10 @@ public interface FlatRepository extends JpaRepository<Flat, Long> {
 
     @Override
     @EntityGraph(attributePaths = {"block"})
+    List<Flat> findAll();
+
+    @Override
+    @EntityGraph(attributePaths = {"block"})
     Page<Flat> findAll(Pageable pageable);
 
     @EntityGraph(attributePaths = {"block"})

@@ -9,6 +9,7 @@ import org.springframework.data.jpa.repository.EntityGraph;
 import org.springframework.data.jpa.repository.JpaRepository;
 import org.springframework.stereotype.Repository;
 
+import java.util.Collection;
 import java.util.List;
 import java.util.Optional;
 
@@ -20,6 +21,9 @@ public interface ResidentRepository extends JpaRepository<Resident, Long> {
 
     @EntityGraph(attributePaths = {"user", "flat", "flat.block"})
     List<Resident> findByFlatIdAndStatus(Long flatId, ResidentStatus status);
+
+    @EntityGraph(attributePaths = {"user", "flat", "flat.block"})
+    List<Resident> findByFlatIdInAndStatus(Collection<Long> flatIds, ResidentStatus status);
 
     @EntityGraph(attributePaths = {"user", "flat", "flat.block"})
     List<Resident> findByUserIdAndStatus(Long userId, ResidentStatus status);
